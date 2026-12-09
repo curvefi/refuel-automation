@@ -84,7 +84,9 @@ Budget 600k of gas per stream. A batch given less reverts rather than executing 
 
 `tenderly/` holds one Web3 Action per chain (ethereum, gnosis, base, polygon), run at `19 */8 * * *`. Each run reads `ready_streams()`, sends the first 16 ids in one `execute_many` with an explicit gas budget, and waits for the receipt. Which ids those are is the contract's decision, not the keeper's.
 
-A run fails, and so alerts, when the batch reverts, when it is still unmined after 20 seconds, or when the key holds less than three runs' worth of `gasLimit x maxFeePerGas`. That last one is worked out per run from the chain's own fee data rather than a floor someone has to keep in step with gas prices, and it is checked before sending, so a key that cannot pay says so instead of failing as an RPC error. With no bounty this key is the only executor, so a silent stall has nothing else to catch it.
+A run fails, and so alerts, when the batch reverts, when it is still unmined after 20 seconds, or when the key holds less than the batch's `gasLimit x maxFeePerGas`. That last one is worked out per run from the chain's own fee data rather than a floor someone has to keep in step with gas prices, and it is checked before sending, so a key that cannot pay says so instead of failing as an RPC error. With no bounty this key is the only executor, so a silent stall has nothing else to catch it.
+
+A run also fails, after its batch is mined and at most once a day, when the key has a week or less of sending left. The keeper keeps what each day's batches cost and the highest fee cap one was sent with, seven days back, in the project's Storage (`spending:<chain>`). The days left are what the key holds above one batch at that highest fee, divided by the week's daily spending. A record younger than a week reads low, so the first week after a deploy it can only be late, not early.
 
 Local checks:
 
