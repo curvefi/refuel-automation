@@ -18,6 +18,12 @@ const PRIVATE_KEY_SECRET = 'KEEPER_PRIVATE_KEY'
 const GAS_PER_STREAM = 600_000n
 const GAS_FIXED = 150_000n
 
+// A run that leaves the key this many days or fewer of sending fails with a top-up notice
+const WARN_DAYS = 7
+// The spending the notice is worked out from: this many days back, today included
+const SPEND_DAYS = 7
+const DAY_SECONDS = 86_400
+
 // A quiet chain answers eth_maxPriorityFeePerGas with zero and ethers sends what it is told;
 // the batch then sits unmined, the run times out, and the next one queues another behind it.
 const MIN_PRIORITY_FEE = 1_000_000_000n
@@ -38,6 +44,32 @@ const STREAMER_ABI = [
 export const gasBudget = (streams: number, maxFeePerGas: bigint) => {
 	const gasLimit = GAS_FIXED + GAS_PER_STREAM * BigInt(streams)
 	return { gasLimit, required: gasLimit * maxFeePerGas }
+}
+
+// One UTC day of a chain's sending: what the batches cost and the highest fee cap one was sent with
+export type SpendDay = { day: number; spent: string; peakFee: string }
+export type Spending = { days: SpendDay[]; warned?: number }
+
+// The day's batch added to the record, days older than the window dropped
+export const recordSpend = (spending: Spending, day: number, spent: bigint, maxFeePerGas: bigint): Spending => {
+	const days = spending.days.filter((entry) => entry.day > day - SPEND_DAYS && entry.day !== day)
+	const today = spending.days.find((entry) => entry.day === day)
+	const peak = today && BigInt(today.peakFee) > maxFeePerGas ? BigInt(today.peakFee) : maxFeePerGas
+	days.push({ day, spent: (BigInt(today?.spent ?? 0) + spent).toString(), peakFee: peak.toString() })
+	return { ...spending, days }
+}
+
+// Days of sending the balance still covers: what is left above one batch at the window's highest
+// fee, at the window's daily spending. A key is done when it cannot be admitted at such a fee,
+// not when it reaches zero. A day with no batch counts as a day nothing was spent, so a record
+// younger than the window reads low for its first week and a chain with a batch a week reads right.
+export const runway = (spending: Spending, balance: bigint, streams: number) => {
+	const spent = spending.days.reduce((sum, entry) => sum + BigInt(entry.spent), 0n)
+	const perDay = spent / BigInt(SPEND_DAYS)
+	const peakFee = spending.days.reduce((peak, entry) => (BigInt(entry.peakFee) > peak ? BigInt(entry.peakFee) : peak), 0n)
+	const reserve = gasBudget(streams, peakFee).required
+	const days = perDay === 0n ? Infinity : balance <= reserve ? 0 : Number(((balance - reserve) * 100n) / perDay) / 100
+	return { days, perDay, reserve }
 }
 
 // RPC URLs carry API keys and ethers puts the failing URL in the error message, so only the
@@ -86,6 +118,41 @@ export type Connection = {
 		execute_many(ids: bigint[], overrides: object): Promise<ContractTransactionResponse>
 	}
 	address: string
+	// Where the spending record is kept between runs; a run without one sends and gives no notice
+	store?: { get(key: string): Promise<unknown>; put(key: string, value: unknown): Promise<void> }
+	now?: () => number
+}
+
+// Amounts in a notice, to five decimals: enough for a gas balance, and a weekly figure worked out by division stays short
+const coins = (wei: bigint) => Number(formatEther(wei)).toFixed(5)
+
+// The record is a convenience: a store that fails must cost neither the batch nor a green run
+const readSpending = async (connection: Connection, key: string): Promise<Spending> => {
+	const stored = (await connection.store?.get(key)) as Spending | null | undefined
+	return stored && Array.isArray(stored.days) ? stored : { days: [] }
+}
+
+// After a batch: its cost goes on the record, and once a day a key with a week or less of
+// sending left says so. Returns the notice to fail the run with, if there is one.
+const topUpNotice = async (config: ChainConfig, connection: Connection, spent: bigint, maxFeePerGas: bigint, balance: bigint, streams: number) => {
+	if (!connection.store) return null
+	const key = `spending:${config.name}`
+	try {
+		const day = Math.floor((connection.now?.() ?? Date.now() / 1000) / DAY_SECONDS)
+		const spending = recordSpend(await readSpending(connection, key), day, spent, maxFeePerGas)
+		const left = runway(spending, balance, streams)
+		const warn = left.days <= WARN_DAYS && spending.warned !== day
+		await connection.store.put(key, warn ? { ...spending, warned: day } : spending)
+		console.log(`[${config.name}] ${coins(balance)} left, about ${coins(left.perDay * 7n)} a week: ${left.days === Infinity ? 'no end in sight' : `${left.days.toFixed(1)} days of sending`}`)
+		if (!warn) return null
+		return (
+			`${config.name}: ${connection.address} holds ${coins(balance)}; it spends about ${coins(left.perDay * 7n)} a week ` +
+			`and needs ${coins(left.reserve)} to send at this week's highest fee, so about ${left.days.toFixed(1)} days of sending are left: top it up`
+		)
+	} catch (error) {
+		console.log(`[${config.name}] spending record failed: ${(error as { code?: string }).code ?? (error as Error).message}`)
+		return null
+	}
 }
 
 export const sweep = async (config: ChainConfig, connection: Connection) => {
@@ -133,7 +200,13 @@ export const sweep = async (config: ChainConfig, connection: Connection) => {
 	// Not caught: a revert rejects here (ethers throws CALL_EXCEPTION rather than returning
 	// a status-0 receipt) and a batch still unmined at the timeout rejects too. Both should
 	// fail the run, because a green run is what let the old keeper stall unnoticed.
-	await transaction.wait(1, RECEIPT_TIMEOUT_MS)
+	const receipt = await transaction.wait(1, RECEIPT_TIMEOUT_MS)
+
+	// The batch is mined; a key about to run dry fails the run all the same, since a failed run
+	// is the only thing that sends a notice
+	const spent = receipt?.fee ?? 0n
+	const notice = await topUpNotice(config, connection, spent, fees.maxFeePerGas, balance - spent, selected.length)
+	if (notice) throw new Error(notice)
 
 	return { ready: ready.length, submitted: selected.length, transactionHash: transaction.hash }
 }
@@ -145,6 +218,14 @@ const connect = async (context: Context, config: ChainConfig): Promise<Connectio
 		provider: provider as unknown as Connection['provider'],
 		streamer: new Contract(config.streamer, STREAMER_ABI, signer) as unknown as Connection['streamer'],
 		address: signer.address,
+		// Values are wrapped, so a key Tenderly Storage does not hold reads as null whatever it answers for it
+		store: {
+			get: async (key) => {
+				const raw: unknown = await context.storage.getJson(key)
+				return raw !== null && typeof raw === 'object' && 'v' in raw ? (raw as { v: unknown }).v : null
+			},
+			put: (key, value) => context.storage.putJson(key, { v: value }),
+		},
 	}
 }
 
