@@ -18,9 +18,6 @@ const PRIVATE_KEY_SECRET = 'KEEPER_PRIVATE_KEY'
 const GAS_PER_STREAM = 600_000n
 const GAS_FIXED = 150_000n
 
-// Runs need to keep going, so the key must cover more than the batch in flight.
-const RUNS_OF_HEADROOM = 3n
-
 // A quiet chain answers eth_maxPriorityFeePerGas with zero and ethers sends what it is told;
 // the batch then sits unmined, the run times out, and the next one queues another behind it.
 const MIN_PRIORITY_FEE = 1_000_000_000n
@@ -35,10 +32,12 @@ const STREAMER_ABI = [
 ]
 
 // A node admits a transaction only if the sender can pay gasLimit x maxFeePerGas up front,
-// whatever it ends up spending, so that product is what "enough gas money" means.
+// whatever it ends up spending, so that product is what "enough gas money" means. It is about
+// eight times what a batch really costs, so a multiple of it on top stalled a key that still
+// held months of gas whenever fees rose.
 export const gasBudget = (streams: number, maxFeePerGas: bigint) => {
 	const gasLimit = GAS_FIXED + GAS_PER_STREAM * BigInt(streams)
-	return { gasLimit, required: gasLimit * maxFeePerGas * RUNS_OF_HEADROOM }
+	return { gasLimit, required: gasLimit * maxFeePerGas }
 }
 
 // RPC URLs carry API keys and ethers puts the failing URL in the error message, so only the
@@ -120,7 +119,7 @@ export const sweep = async (config: ChainConfig, connection: Connection) => {
 	if (balance < required) {
 		throw new Error(
 			`${config.name}: ${address} holds ${formatEther(balance)}, under the ` +
-				`${formatEther(required)} that ${RUNS_OF_HEADROOM} runs of ${selected.length} streams need`,
+				`${formatEther(required)} a batch of ${selected.length} streams needs at the current fee`,
 		)
 	}
 

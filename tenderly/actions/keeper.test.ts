@@ -41,14 +41,18 @@ const connection = (options: {
 	address: '0xkeeper',
 })
 
+// The fee cap the fake connection leads to: 1 gwei quoted plus the 1 gwei tip floor
+const GWEI = 1_000_000_000n
+
 describe('the gas budget', () => {
 	it('asks for what the contract demands per stream', () => {
 		expect(gasBudget(16, 1n).gasLimit).toBe(9_750_000n)
 	})
 
-	it('requires the full reservation a node makes, several runs over', () => {
-		// 9.75M gas at 11 gwei is 0.107 ETH for one run, so a floor near it is not enough.
-		expect(gasBudget(16, 11_000_000_000n).required).toBe(321_750_000_000_000_000n)
+	it('requires the reservation a node makes for the batch and no more', () => {
+		// 9.75M gas at 11 gwei is 0.107 ETH. Three times that stalled a key holding 0.04 ETH
+		// that had spent 0.01 in two months.
+		expect(gasBudget(16, 11_000_000_000n).required).toBe(107_250_000_000_000_000n)
 	})
 })
 
@@ -93,11 +97,18 @@ describe('a run', () => {
 
 	it('refuses to send when the key cannot cover the reservation', async () => {
 		const sent: Sent[] = []
-		const thin = gasBudget(2, 1_000_000_000n).required - 1n
+		const thin = gasBudget(2, 2n * GWEI).required - 1n
 		expect(sweep(ethereum, connection({ ready: [4n, 5n], balance: thin, sent }))).rejects.toThrow(
 			/under the/,
 		)
 		expect(sent).toEqual([])
+	})
+
+	it('sends when the key covers this batch and nothing beyond it', async () => {
+		const sent: Sent[] = []
+		const exact = gasBudget(2, 2n * GWEI).required
+		await sweep(ethereum, connection({ ready: [4n, 5n], balance: exact, sent }))
+		expect(sent.length).toBe(1)
 	})
 
 	it('sends at the last mined nonce and never below the fee floor', async () => {
